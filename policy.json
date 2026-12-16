@@ -1,17 +1,13 @@
 {
-  "version": "2",
+  "version": "1",
   "window_days": 30,
   "late_window_end": 60,
   "defect_cover_days": 365,
   "label_fee": 8,
   "incomplete_pct": 15,
-  "approval_limit": "150",
+  "approval_limit": 250,
   "max_returns_90d": 3,
   "returns_lookback_days": 90,
   "approval_channel": "refund-approvals",
-  "signature": "Halden Trail Support",
-  "holiday_start": "11-15",
-  "holiday_end": "12-31",
-  "holiday_window_days": 45,
-  "credit_bonus_pct": "10"
+  "signature": "Halden Trail Support"
 }

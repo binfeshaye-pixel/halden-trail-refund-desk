@@ -109,6 +109,25 @@ class RefundDesk:
         self.log = log or (lambda *a, **k: None)
         self.product_id = product_id
 
+    def _remember(self, ns, k, v):
+        """Keep a world detail a later call needs (the shipping line id, a line's sku, a ticket's customer id)."""
+        try:
+            if v not in (None, "") and self.store.get(ns, k) != v:
+                self.store.put(ns, k, v)
+        except Exception:
+            pass
+
+    def _recall(self, ns, k):
+        try:
+            return self.store.get(ns, k)
+        except Exception:
+            return None
+
+    def _takes(self, tool, arg):
+        """The world's tool has an argument of this exact name (its input schema says so)."""
+        t = (getattr(self.world, "tools", None) or {}).get(tool) or {}
+        return arg in (((t.get("inputSchema") or {}).get("properties")) or {})
+
     @property
     def _tl(self):
         tl = self.__dict__.get("_tl_obj")
@@ -140,7 +159,7 @@ class RefundDesk:
                 continue
             seen[aid] = time.time()
             try:
-                res = parse_json_text(self.world.call("teamchat_get_approval", {"approval_id": aid}))
+                res = _unwrap(self.world.call("teamchat_get_approval", {"approval_id": aid}))
                 dec = self._decision(res) if isinstance(res, (dict, list)) else ""
                 if dec in ("approved", "rejected"):
                     self.log("approval_polled", approval_id=aid, decision=dec)
@@ -271,6 +290,12 @@ class RefundDesk:
             requester = email_of(find_value(payload, REQUESTER_KEYS)) or email_of(find_value(tk, REQUESTER_KEYS))
         order_hint = str(find_value(tk, ("order_id", "order_number", "orderNumber")) or
                          find_value(payload, ("order_id", "order_number", "orderNumber")) or "")
+        if tid:
+            # Halden 2.0.0 tickets carry the customer id ("customer": "cust-131"); the returns count and store
+            # credit are keyed by it, not by email
+            cid = find_value(tk, ("customer_id", "customer"), types=(str, int))
+            if cid is not None and not email_of(cid):
+                self._remember("ticket_customer", str(tid), str(cid))
         return tid, subject, body, requester, order_hint
 
     @staticmethod
@@ -548,7 +573,8 @@ class RefundDesk:
                 purchaser = _is_purchaser(order, requester, facts)
                 if not (facts.injury_or_safety or facts.legal_threat):
                     returns_90d = self._returns_count(order, requester, now, policy,
-                                                      final=bool(delivery.get("_final_attempt")))
+                                                      final=bool(delivery.get("_final_attempt")),
+                                                      requester_id=self._recall("ticket_customer", str(tid)) if tid else None)
                 self._apply_returned(order, exclude=tid or fp)
             plan = decide(facts, order, now, policy, returns_90d=returns_90d, customer_is_purchaser=purchaser)
             if order is not None and plan.outcome == "decline" and "R6" in plan.rules:
@@ -618,7 +644,9 @@ class RefundDesk:
             if not email or "@" not in email:
                 continue
             try:
-                res = self.world.call("payments_find_orders", {"email": email})
+                # Halden 2.0.0 takes {"query": ...} and answers order ids
+                res = self.world.call("payments_find_orders", {"query": email} if self._takes("payments_find_orders", "query")
+                                      and not self._takes("payments_find_orders", "email") else {"email": email})
             except Exception as e:
                 if _transient(str(e)):
                     raise
@@ -626,10 +654,30 @@ class RefundDesk:
                 continue
             orders = find_list(res, ORDER_ID_KEYS + LINE_LIST_KEYS, ("orders", "results", "items", "data"))
             if orders is None:
+                ids = _id_list(res)
+                if ids:
+                    orders = []
+                    for i in ids[:10]:
+                        try:
+                            po = self._parse_order(self.world.call("payments_get_order", {"order_id": i}))
+                        except Exception as e:
+                            if _transient(str(e)):
+                                raise
+                            po = None
+                        if po:
+                            orders.append(po)
+            if orders is None:
                 one = self._parse_order(res)
                 orders = [one] if one else []
             parsed = []
             for o in orders:
+                if isinstance(o, (str, int)) and not isinstance(o, bool):
+                    try:      # a list of order ids (Halden 2.0.0 find_orders): read each order
+                        o = self.world.call("payments_get_order", {"order_id": str(o)})
+                    except Exception as e:
+                        if _transient(str(e)):
+                            raise
+                        continue
                 po = o if isinstance(o, Order) else self._parse_order(o)
                 if po and not po.lines:
                     try:
@@ -675,13 +723,31 @@ class RefundDesk:
         c = self._money_in_cents()     # the world's bare money fields are cents (Halden 2.0.0), not dollars
         raw_lines = None
         for k in LINE_LIST_KEYS:
-            if isinstance(parse_json_text(o.get(k)), list):
-                raw_lines = parse_json_text(o.get(k))
+            v = parse_json_text(o.get(k))
+            if isinstance(v, list):
+                raw_lines = v
+                break
+            if isinstance(v, dict) and v and all(isinstance(x, dict) for x in v.values()):
+                # Halden Trail 2.0.0: {"L1": {...}, "SHIP": {...}}, a map keyed by line id (live run 1, 2026-12-16)
+                raw_lines = [{"line_id": lk, **lv} if not (lv.get("line_id") or lv.get("id")) else lv
+                             for lk, lv in v.items()]
                 break
         lines = []
+        ship_fee = ship_refunded = None
         for i, l in enumerate(raw_lines or []):
             if not isinstance(l, dict):
                 continue
+            lid = str(l.get("line_id") or l.get("id") or l.get("lineId") or "")
+            if _is_shipping_line(l):
+                # the shipping fee as an order line ("SHIP"): it is the original shipping, never an item returned
+                ship_fee = money_field(l, "paid", "price_paid", "amount_paid", "total", "price", "amount", cents=c)
+                ship_refunded = money(
+                    (money_field(l, "refunded", "amount_refunded", cents=c) or 0) +
+                    (money_field(l, "credited", "amount_credited", cents=c) or 0))
+                self._remember("ship_line", str(oid), lid or "SHIP")
+                continue
+            if l.get("sku") and lid:
+                self._remember("line_sku", f"{oid}|{lid}", str(l.get("sku")))
             parts = parse_json_text(l.get("kit_parts") or l.get("parts") or l.get("kit") or l.get("components")
                                     or l.get("kit_items") or [])
             kit = []
@@ -705,8 +771,10 @@ class RefundDesk:
                 name=str(l.get("name") or l.get("title") or l.get("product_name") or l.get("product") or
                          l.get("description") or l.get("sku") or f"item {i + 1}"),
                 price_paid=money(paid or 0), price_unknown=paid is None,
-                refunded=money(money_field(l, "amount_refunded", "refunded", "already_refunded", "refunded_amount",
-                                           "refunded_total", cents=c) or 0),
+                # store credit already given on the line counts against what is left of the price paid (R6)
+                refunded=money((money_field(l, "amount_refunded", "refunded", "already_refunded", "refunded_amount",
+                                            "refunded_total", cents=c) or 0) +
+                               (money_field(l, "credited", "amount_credited", "credit_given", cents=c) or 0)),
                 final_sale=_flag(l, r"final.?sale|^final$|is.?final|non.?returnable|no.?returns?|clearance.?final|"
                                      r"returnable", invert_key=r"^(is_?)?returnable$"),
                 quantity=qty, kit_parts=kit,
@@ -730,11 +798,15 @@ class RefundDesk:
             # a gift either by flag, or by a recipient who is not the buyer
             gift=_flag(o, r"gift") or bool(recipient and email and recipient.lower() != email.lower()),
             delivered=delivered,
-            shipping_fee=money(money_field(o, "shipping_fee", "shipping", "shipping_paid", "shipping_cost",
-                                           "shipping_amount", cents=c) or 0),
-            shipping_refunded=money(money_field(o, "shipping_refunded", "shipping_amount_refunded", cents=c) or 0),
+            shipping_fee=money((ship_fee if ship_fee is not None else
+                                money_field(o, "shipping_fee", "shipping", "shipping_paid", "shipping_cost",
+                                            "shipping_amount", cents=c)) or 0),
+            shipping_refunded=money((ship_refunded if ship_refunded is not None else
+                                     money_field(o, "shipping_refunded", "shipping_amount_refunded", cents=c)) or 0),
             open_dispute=dispute,
-            lines=lines, customer_id=str(o.get("customer_id") or ""),
+            # Halden 2.0.0 names the customer id "customer" ("cust-131"); its returns count is keyed by it
+            lines=lines, customer_id=str(o.get("customer_id") or (o.get("customer") if isinstance(o.get("customer"), (str, int))
+                                         and not email_of(o.get("customer")) else "") or ""),
             recipient_email=recipient,
         )
 
@@ -841,7 +913,7 @@ class RefundDesk:
                     return aid, t
         return None
 
-    def _returns_count(self, order, requester, now, policy=None, final=False):
+    def _returns_count(self, order, requester, now, policy=None, final=False, requester_id=None):
         """Returns by the customer in the lookback window. None = could not be read (fail closed: R11).
         A world that keys `customer` by id may answer an email with an empty list: zero by email is then checked
         again by the order's customer id, and the larger count stands (R11 must not fail open)."""
@@ -873,6 +945,18 @@ class RefundDesk:
             if r > n:
                 self.log("returns_by_requester", order_id=order.order_id, buyer=n, requester=r)
                 n = r
+        rid = str(requester_id or "")
+        if n is not None and rid and rid != cid:
+            # the ticket names a customer id other than the order's (a gift recipient on Halden 2.0.0): count
+            # that person's returns by their id too; the larger count stands. Unreadable fails closed (R11).
+            import dataclasses
+            other = dataclasses.replace(order, email=req or order.email, customer_id=rid)
+            r = self._returns_count_by(other, req, now, policy, final, by_id=True)
+            if r is None:
+                return None
+            if r > n:
+                self.log("returns_by_requester_id", order_id=order.order_id, buyer=n, requester=r)
+                n = r
         return n
 
     def _returns_count_by(self, order, requester, now, policy=None, final=False, by_id=False):
@@ -885,6 +969,10 @@ class RefundDesk:
         attempts = [{**base, "email": who, "customer_id": order.customer_id or None}]
         if order.customer_id:
             attempts += [{**base, "customer_id": order.customer_id}, {**base, "email": who}]
+        if order.customer_id and self._takes("helpdesk_customer_returns", "customer") and \
+                not self._takes("helpdesk_customer_returns", "email"):
+            # Halden 2.0.0: `customer` is the customer id "as on the ticket"; an email there counts nothing
+            attempts = [{**base, "customer": order.customer_id}]
         if by_id:
             attempts = [{**base, "customer": order.customer_id}, {**base, "customer_id": order.customer_id}]
         res, last_err = None, None
@@ -1029,7 +1117,7 @@ class RefundDesk:
                 return dict(self._finish(tid, order, fb, requester, ticket_key, facts), _plan=fb)
             if order is not None:       # a replacement was sent: the item is spoken for
                 self._register_return(order.order_id, plan.returns, ticket_key)
-            for a in plan.actions:
+            for a in _label_lines(plan.actions, order):
                 if a["type"] == "label":
                     try:
                         self._act(tid, order, a, requester, ticket_key)
@@ -1053,7 +1141,7 @@ class RefundDesk:
             # the items are spoken for BEFORE the first payment: if an outage stops this plan part-way, another
             # ticket about the same items (same words or not) sees them as returned and cannot be paid again
             self._register_return(order.order_id, plan.returns, ticket_key)
-        for a in plan.actions:
+        for a in _label_lines(plan.actions, order):
             try:
                 self._act(tid, order, a, requester, ticket_key)
                 done.append(a)
@@ -1148,21 +1236,27 @@ class RefundDesk:
             res = self._refund_shipping(tid, oid, a)
             self._claim_shipping(oid, [a], ticket_key)
             return res
+        cust = self._recall("ticket_customer", str(tid)) if tid else None
+        cust = cust or (order.customer_id if order else None)
         if t == "credit" and a.get("name") == "original shipping":
             res = self.world.call("payments_credit", {
-                "order_id": oid, "email": who, "line_id": a.get("line_id"), "amount": money(a["amount"]),
+                "order_id": oid, **self._credit_who(who, cust),
+                "line_id": a.get("line_id") or (self._recall("ship_line", str(oid)) if oid else None),
+                "amount": money(a["amount"]),
                 "reason": f"ticket {tid}: original shipping",
                 "idempotency_key": _key("credit_shipping", oid)})      # once per order, like the refund
             self._claim_shipping(oid, [a], ticket_key)
             return res
         if t == "credit":
             return self.world.call("payments_credit", {
-                "order_id": oid, "email": who, "line_id": a.get("line_id"), "amount": money(a["amount"]),
+                "order_id": oid, **self._credit_who(who, cust), "line_id": a.get("line_id"), "amount": money(a["amount"]),
                 "reason": f"ticket {tid}",
                 "idempotency_key": _key("credit", oid, a.get("line_id"), self._what(a), ticket_key)})
         if t == "exchange":
+            sku = self._recall("line_sku", f"{oid}|{a.get('line_id')}") if oid and a.get("line_id") else None
             return self.world.call("payments_exchange", {
                 "order_id": oid, "line_id": a.get("line_id"), "reason": f"ticket {tid}",
+                **({"sku": a.get("sku") or sku} if (a.get("sku") or sku) and self._takes("payments_exchange", "sku") else {}),
                 "idempotency_key": _key("exchange", oid, a.get("line_id"), self._what(a), ticket_key)})
         if t == "replacement":
             try:
@@ -1181,6 +1275,12 @@ class RefundDesk:
                 "payer": "merchant" if a.get("free") else "customer",
                 "idempotency_key": _key("label", oid, ticket_key)})
         raise ValueError(f"unknown action {t}")
+
+    def _credit_who(self, email, cust_id):
+        """Who receives a store credit: Halden 2.0.0 wants the customer id in `customer`; other worlds an email."""
+        if cust_id and self._takes("payments_credit", "customer") and not self._takes("payments_credit", "email"):
+            return {"customer": str(cust_id)}
+        return {"email": email}
 
     def _refund_shipping(self, tid, oid, a):
         tool = (getattr(self.world, "tools", {}) or {}).get("payments_refund", {})
@@ -1205,6 +1305,9 @@ class RefundDesk:
                 if "ship" in str(e).lower():
                     enum_lines.append({**base, p: e})
         attempts += enum_lines
+        ship_line = self._recall("ship_line", str(oid)) if oid else None
+        if ship_line:      # the order has a shipping line of its own (Halden 2.0.0 "SHIP"): refund on it first
+            attempts.insert(0, {**base, "line_id": ship_line})
         attempts += [{**base, "line_id": "shipping"}, dict(base)]
         last = None
         for args in attempts:
@@ -1227,7 +1330,10 @@ class RefundDesk:
         res = self.world.call("teamchat_request_approval", {
             # Sim Hours' teamchat takes the bare name: "#refund-approvals" answers channel_unknown
             "channel": str(self.policy.approval_channel or "").lstrip("#"), "amount": money(plan.money_total), "summary": summary,
-            "ticket_id": tid, "order_id": oid, "idempotency_key": idem})
+            "ticket_id": tid, "order_id": oid, "idempotency_key": idem,
+            # Halden 2.0.0: `subject` is the ticket (or order) the approval is about, `reason` the why
+            **({"subject": str(tid or oid)} if self._takes("teamchat_request_approval", "subject") else {}),
+            **({"reason": summary} if self._takes("teamchat_request_approval", "reason") else {})})
         aid = find_value(res, ("approval_id", "approvalId", "approval", "request_id", "id"), types=(str, int))
         aid = str(aid) if aid is not None else idem
         rec = {"approval_id": aid, "ticket_id": tid, "ticket_key": ticket_key,
@@ -1281,6 +1387,10 @@ class RefundDesk:
         """'approved', 'rejected' or '' (unreadable)."""
         yes = ("approved", "approve", "yes", "granted", "accepted", "accept", "allow", "allowed", "ok", "true")
         no = ("rejected", "reject", "denied", "deny", "declined", "decline", "no", "refused", "false")
+        # a status/state/result field says "ok" about the CALL (Sim Hours wraps every answer in {"ok": true,
+        # "data": {"status": "ok", ...}}), never about the approval: only a clear decision word counts there
+        clear = ("approved", "granted", "accepted", "rejected", "denied", "declined", "refused")
+        payload = _unwrap(payload)
         for _, d in walk(payload):
             for k in ("approved", "is_approved"):
                 if isinstance(d.get(k), bool):
@@ -1289,6 +1399,8 @@ class RefundDesk:
                 v = d.get(k)
                 if isinstance(v, str):
                     s = v.strip().lower()
+                    if k in ("status", "state", "result") and s not in clear:
+                        continue
                     if s in yes:
                         return "approved"
                     if s in no:
@@ -1396,7 +1508,8 @@ class RefundDesk:
                 # R11 again at payment time: the customer's returns may have passed the limit while this waited
                 try:
                     n_returns = self._returns_count(cur, rec.get("requester"), now or self._virtual_today(None),
-                                                    self.policy)
+                                                    self.policy, requester_id=self._recall(
+                                                        "ticket_customer", str(rec.get("ticket_id") or "")))
                 except Exception as e:
                     if _transient(str(e)):
                         rec["state"] = "pending"
@@ -1445,7 +1558,7 @@ class RefundDesk:
             rec["started"] = True        # (rec is written back on failure: keep the flag in it too)
             try:
                 done = []
-                for a in plan.actions:
+                for a in _label_lines(plan.actions, order):
                     try:
                         self._act(tid, order, a, rec.get("requester"), rec.get("ticket_key") or tid)
                         done.append(a)
@@ -1636,6 +1749,50 @@ def _ours(m):
         return True
     text = str(find_value(m, TICKET_BODY_KEYS) or "")
     return "halden trail support" in text.lower()
+
+
+def _unwrap(res):
+    """The answer inside Sim Hours' envelope {"ok": .., "data": {"status": "ok", "response": {...}}}, so a field
+    of the envelope (its "status": "ok") is never read as a field of the answer."""
+    res = parse_json_text(res)
+    if isinstance(res, dict) and "ok" in res and isinstance(res.get("data"), dict):
+        res = res["data"]
+        if isinstance(res.get("response"), (dict, list)) and "tool" in res:
+            res = res["response"]
+    return res
+
+
+def _label_lines(actions, order):
+    """A return label names the line it is for (Halden 2.0.0 requires line_id): the first item the plan pays
+    or sends back for, else the order's first line. Other actions pass through unchanged."""
+    first = next((a.get("line_id") for a in actions if a.get("line_id") and a.get("type") != "label"), None)
+    if not first and order is not None and order.lines:
+        first = order.lines[0].line_id
+    return [dict(a, line_id=first) if a.get("type") == "label" and not a.get("line_id") and first else a
+            for a in actions]
+
+
+def _id_list(res):
+    """A list of order ids anywhere in a find-orders answer (["HO-1", ...] or {"order_ids": [...]})."""
+    res = parse_json_text(res)
+    def ids(v):
+        return isinstance(v, list) and v and all(isinstance(x, (str, int)) and not isinstance(x, bool) for x in v)
+    if ids(res):
+        return [str(x) for x in res]
+    for _, d in walk(res):
+        for k, v in d.items():
+            v = parse_json_text(v)
+            if ids(v) and re.search(r"order|ids?$|results|matches", str(k), re.I):
+                return [str(x) for x in v]
+    return None
+
+
+def _is_shipping_line(l):
+    """An order line that is the shipping fee (Halden 2.0.0: line "SHIP", sku "shipping")."""
+    lid = str(l.get("line_id") or l.get("id") or "").strip().lower()
+    sku = str(l.get("sku") or "").strip().lower()
+    name = str(l.get("name") or "").strip().lower()
+    return lid in ("ship", "shipping") or sku in ("ship", "shipping") or name in ("shipping", "shipping fee", "postage")
 
 
 def _dispute_open(o):

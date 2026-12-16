@@ -301,7 +301,11 @@ GIFT_RECIPIENT = re.compile(r"\b((received|got|was given|were given|been given|g
                             r"got (it|this|them) from|received (it|this|them) from|"
                             # "My aunt gave me this fleece for Christmas", "This fleece was a gift" (not "a gift for
                             # my sister", which the buyer writes)
-                            r"gave me|(it|this|that|these|they|\w+) (was|were) (a |my )?(gift|present)(?!\s+(for|to)\b))\b",
+                            # ... but not the shop giving money: "You already gave me $50 back" (Halden live run 1)
+                            r"(?<!you )(?<!already )(?<!they )(?<!team )(?<!support )(?<!store )gave me"
+                            r"(?! (\$|\d|(a |some |my |the |partial )*(refund|credit|money|discount|voucher)|back\b|"
+                            r"[\w$.,']+ (back|off|refund(ed)?|credit)\b))|"
+                            r"(it|this|that|these|they|\w+) (was|were) (a |my )?(gift|present)(?!\s+(for|to)\b))\b",
                             re.I)
 GIFT = re.compile(r"\b(gift|gifted|present|given to me|got (it|this|them) from|received (it|this|them) from|"
                   r"bought (it|this|them) for me|sent (it|this|them) to me)\b", re.I)
