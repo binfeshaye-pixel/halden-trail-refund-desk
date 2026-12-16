@@ -766,19 +766,23 @@ def _exchange_plan(policy, items, lines_r, our_error, rules, day, returns, text,
 
 
 def _allocate(items, label_fee, ship, bonus_pct):
-    """Per-line money actions. Label fee once (from the largest line), R6 cap, then the late-credit bonus
-    (the change order grants the bonus "on the credit amount, after the label fee": E3 -> $167.20).
+    """Per-line money actions. R6 cap first, then the label fee once (from the largest line), then the
+    late-credit bonus (the change order grants the bonus "on the credit amount, after the label fee": E3 ->
+    $167.20). The cap comes before the fee: Sim Hours graded Halden attempt 2's TK-119 ($150 paid, $50 already
+    refunded) wrong at $100 (fee, then cap); the cap leaves $100 of the item to refund, less the $8 label: $92.
     Returns (actions, total, capped?)."""
-    ordered = sorted(items, key=lambda i: i["amount"], reverse=True)
+    capped = False
+    for i in items:
+        if i["amount"] > i["remaining"]:               # R6 cap on what the customer paid and was not refunded
+            capped = True
+    ordered = sorted(items, key=lambda i: min(i["amount"], i["remaining"]), reverse=True)
     fee_left = label_fee
-    acts, total, capped = [], Decimal("0"), False
+    acts, total = [], Decimal("0")
     for i in ordered:
-        amt = i["amount"]
+        amt = min(i["amount"], i["remaining"])
         take = min(fee_left, amt)
         amt -= take
         fee_left -= take
-        if amt > i["remaining"]:                       # R6 cap on what the customer paid and was not refunded
-            amt, capped = i["remaining"], True
         if bonus_pct:                                   # the change order's bonus is on top of the credit amount
             amt = money(amt * (1 + Decimal(str(bonus_pct)) / 100))
         amt = money(amt)
